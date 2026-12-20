@@ -37,6 +37,7 @@ import androidx.media3.effect.MatrixTransformation
 import androidx.media3.effect.OverlayEffect
 import androidx.media3.effect.Presentation
 import androidx.media3.effect.RgbMatrix
+import androidx.media3.effect.SingleColorLut
 import androidx.media3.effect.SpeedChangeEffect
 import androidx.media3.effect.TextureOverlay
 import androidx.media3.transformer.Composition
@@ -47,7 +48,9 @@ import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
+import com.example.pocketcraft.model.BackgroundMode
 import com.example.pocketcraft.model.BlurMode
+import com.example.pocketcraft.model.ColorGradeConfig
 import com.example.pocketcraft.model.FilterConfig
 import com.example.pocketcraft.model.OverlayKind
 import com.example.pocketcraft.model.VideoFilterPreset
@@ -181,6 +184,11 @@ object VideoExporter {
         val clock = SegmentClock(startMs)
         val videoEffects = mutableListOf<Effect>()
         videoEffects.add(Presentation.createForWidthAndHeight(size.width, size.height, Presentation.LAYOUT_SCALE_TO_FIT))
+        if (project.background.mode != BackgroundMode.OFF) {
+            // Nach Presentation ausführen, damit ML Kit aufrechte Frames im Ziel-Seitenverhältnis erhält
+            // und das Ersatz-Hintergrundbild das gesamte Ausgabebild ohne Letterboxing füllt.
+            videoEffects.add(BackgroundReplaceGlEffect(context, project.background))
+        }
         videoEffects.add(transformEffect(project, clock, size))
         videoEffects.addAll(colorEffects(project, clock))
         if (project.blur.mode == BlurMode.FULL_FRAME && project.blur.radiusPx > 0.5f) {
@@ -245,25 +253,41 @@ object VideoExporter {
         }
     }
 
-    /** Dynamic per-frame color filter (supports both global filter and timed filter spans). */
+    /**
+     * Wendet das vollständige FilmCraft Color Grading inkl. 33³-3D-LUT (`.cube` oder eingebaut)
+     * über Media3 `SingleColorLut` an. Falls zeitgebundene Filter-/Grading-Spans aktiv sind,
+     * wird für diese zusätzlich eine dynamische `RgbMatrix` verwendet.
+     */
     private fun colorEffects(project: VideoProject, clock: SegmentClock): List<Effect> {
-        val hasTimedFilter = project.timedFormatSpans.any { it.filterPreset != null }
-        if (FilterMath.colorMatrix(project.filter) == null && !hasTimedFilter) return emptyList()
-        return listOf(
+        val hasTimedFilter = project.timedFormatSpans.any { it.filterPreset != null || it.colorGrade != null }
+        if (!hasTimedFilter) {
+            val compiled = ColorGrading.compileLut(project.filter, project.colorGrade, project.customLuts, size = 33)
+                ?: return emptyList()
+            return listOf(SingleColorLut.createFromCube(compiled.toAndroidArgbCube()))
+        }
+        val effects = mutableListOf<Effect>()
+        if (!project.colorGrade.isNeutral()) {
+            ColorGrading.compileLut(FilterConfig(), project.colorGrade, project.customLuts, size = 33)?.let {
+                effects.add(SingleColorLut.createFromCube(it.toAndroidArgbCube()))
+            }
+        }
+        effects.add(
             RgbMatrix { presentationTimeUs, _ ->
-                buildGlColorMatrix(project.filterAt(clock.sourceMs(presentationTimeUs)))
+                val ms = clock.sourceMs(presentationTimeUs)
+                buildGlColorMatrix(project.filterAt(ms), project.colorGradeAt(ms))
             },
         )
+        return effects
     }
 
-    private fun buildGlColorMatrix(config: FilterConfig): FloatArray {
-        val m = FilterMath.colorMatrix(config) ?: return floatArrayOf(
+    private fun buildGlColorMatrix(config: FilterConfig, grade: ColorGradeConfig = ColorGradeConfig()): FloatArray {
+        val m = FilterMath.colorMatrix(config, grade) ?: return floatArrayOf(
             1f, 0f, 0f, 0f,
             0f, 1f, 0f, 0f,
             0f, 0f, 1f, 0f,
             0f, 0f, 0f, 1f,
         )
-        // FilterMath yields a 4x5 row-major matrix with translation in col 4 (0..255); convert to 4x4 column-major GL matrix
+        // FilterMath liefert eine 4x5 row-major Matrix (Offset in Spalte 4, 0..255) -> 4x4 column-major GL Matrix
         val gl = FloatArray(16)
         for (row in 0 until 3) {
             for (col in 0 until 3) {
@@ -274,6 +298,14 @@ object VideoExporter {
         gl[15] = 1f
         return gl
     }
+
+    /** Exportiert eine fertig gerenderte lokale MP4-Datei (z.B. vom SSH-Server) direkt in Google Fotos. */
+    suspend fun publishExistingFileToGallery(context: Context, file: File, title: String): Outcome =
+        withContext(Dispatchers.IO) {
+            val copy = File(context.cacheDir, "ssh_publish_${System.currentTimeMillis()}.mp4")
+            file.copyTo(copy, overwrite = true)
+            publishToGallery(context, copy, title)
+        }
 
     /** Pixel pro dp, damit Texte/Emojis im Video so groß wirken wie in der Vorschau (~391x421 dp Bühne). */
     internal fun dpScale(size: OutputSize, project: VideoProject): Float = ExportLayout.dpScale(size, project)
@@ -365,6 +397,7 @@ internal class ExportOverlayRenderer(
         val t = project.transformAt(sourceMs)
         val activeBlur = project.blurAt(sourceMs)
         val activeFilter = project.filterAt(sourceMs)
+        val activeGrade = project.colorGradeAt(sourceMs)
         val activeFade = project.videoFadeAt(sourceMs)
         val hasCrop = t.cropLeft > 0.005f || t.cropTop > 0.005f || t.cropRight < 0.995f || t.cropBottom < 0.995f
         val overlays = project.overlays.filter { it.isVisibleAt(sourceMs, project.trimEndMs) }
@@ -390,7 +423,7 @@ internal class ExportOverlayRenderer(
         val canvas = Canvas(bmp)
 
         drawCropMask(canvas, t)
-        drawVignette(canvas, activeFilter)
+        drawVignette(canvas, activeFilter, activeGrade.vignette)
         drawZoneBlur(canvas, activeBlur)
         drawVideoFade(canvas, activeFade)
         for (ov in overlays) drawOverlay(canvas, ov, sourceMs)
@@ -400,10 +433,11 @@ internal class ExportOverlayRenderer(
         return bmp
     }
 
-    private fun drawVignette(canvas: Canvas, filterConfig: FilterConfig) {
-        if (filterConfig.vignetteStrength <= 0.02f) return
-        if (filterConfig.preset == VideoFilterPreset.NONE && kotlin.math.abs(filterConfig.vignetteStrength - 0.15f) <= 0.01f) return
-        val edgeAlpha = ((filterConfig.vignetteStrength * 0.75f).coerceIn(0f, 0.85f) * 255).roundToInt()
+    private fun drawVignette(canvas: Canvas, filterConfig: FilterConfig, gradeVignette: Float = 0f) {
+        val effStrength = maxOf(filterConfig.vignetteStrength, gradeVignette)
+        if (effStrength <= 0.02f) return
+        if (gradeVignette <= 0.02f && filterConfig.preset == VideoFilterPreset.NONE && kotlin.math.abs(filterConfig.vignetteStrength - 0.15f) <= 0.01f) return
+        val edgeAlpha = ((effStrength * 0.75f).coerceIn(0f, 0.85f) * 255).roundToInt()
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = RadialGradient(
                 w / 2f, h / 2f, maxOf(w, h) * 0.62f,

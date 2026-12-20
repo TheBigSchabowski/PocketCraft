@@ -1,11 +1,16 @@
 package com.example.pocketcraft.desktop
 
+import com.example.pocketcraft.engine.BackgroundCompositor
+import com.example.pocketcraft.engine.ColorGrading
 import com.example.pocketcraft.engine.ExportLayout
 import com.example.pocketcraft.engine.FilterMath
+import com.example.pocketcraft.model.BackgroundFillType
+import com.example.pocketcraft.model.BackgroundMode
 import com.example.pocketcraft.model.BlurConfig
 import com.example.pocketcraft.model.BlurMode
 import com.example.pocketcraft.model.BuiltInFont
 import com.example.pocketcraft.model.CanvasOverlay
+import com.example.pocketcraft.model.ColorGradeConfig
 import com.example.pocketcraft.model.CropZoomState
 import com.example.pocketcraft.model.FilterConfig
 import com.example.pocketcraft.model.OverlayKind
@@ -39,6 +44,7 @@ import org.jetbrains.skia.paragraph.ParagraphBuilder
 import org.jetbrains.skia.paragraph.ParagraphStyle
 import org.jetbrains.skia.paragraph.TextStyle
 import org.jetbrains.skia.paragraph.TypefaceFontProvider
+import java.io.File
 import kotlin.math.roundToInt
 
 /**
@@ -74,19 +80,106 @@ class DesktopFrameRenderer(
     }
 
     private var cachedFilter: FilterConfig? = null
+    private var cachedGrade: ColorGradeConfig? = null
     private var cachedBlur: BlurConfig? = null
     private var activeColorFilter: ColorFilter? = null
     private var activeImageFilter: ImageFilter? = null
     private val videoPaint = Paint()
 
-    private fun updateVideoPaint(filterConfig: FilterConfig, blurConfig: BlurConfig) {
-        if (filterConfig != cachedFilter) {
+    // Hintergrund-Austausch & KI-Segmentierung
+    private val aiSegmenter: DesktopAiSegmenter? =
+        if (project.background.mode.usesAiMask()) {
+            DesktopAiSegmenter(
+                mode = project.background.mode,
+                studioPoints = project.background.studioPoints,
+                studioMaxSize = project.background.studioMaxSize,
+            )
+        } else {
+            null
+        }
+    private var staticBgBgra: ByteArray? = loadStaticBgBgra()
+    private var bgVideoGrabber: org.bytedeco.javacv.FFmpegFrameGrabber? = openBgVideoGrabber()
+    private var bgVideoDurationMs: Long = bgVideoGrabber?.let { (it.lengthInTime / 1000L).coerceAtLeast(500L) } ?: 0L
+    private var cachedBgVideoBgra: ByteArray? = null
+    private var lastBgVideoBucket: Long = -1L
+    private var prevBgMask: FloatArray? = null
+    private val workInfo = ImageInfo(size.width, size.height, ColorType.BGRA_8888, ColorAlphaType.PREMUL)
+    private val workBitmap = Bitmap().apply { allocPixels(workInfo) }
+    private val workCanvas = Canvas(workBitmap)
+
+    private fun loadStaticBgBgra(): ByteArray? {
+        val bg = project.background
+        if (bg.mode == BackgroundMode.OFF || bg.fillType != BackgroundFillType.IMAGE) return null
+        val path = bg.imagePath?.takeIf { it.isNotBlank() } ?: return null
+        val file = File(path).takeIf { it.isFile } ?: return null
+        return runCatching {
+            val img = Image.makeFromEncoded(file.readBytes())
+            img.use { src -> rasterizeCenterCrop(src) }
+        }.getOrNull()
+    }
+
+    private fun openBgVideoGrabber(): org.bytedeco.javacv.FFmpegFrameGrabber? {
+        val bg = project.background
+        if (bg.mode == BackgroundMode.OFF || bg.fillType != BackgroundFillType.VIDEO) return null
+        val path = bg.videoPath?.takeIf { it.isNotBlank() } ?: return null
+        val file = File(path).takeIf { it.isFile } ?: return null
+        return runCatching {
+            val vInfo = VideoSource.probe(file)
+            VideoSource.open(file, vInfo, maxLongSide = maxOf(size.width, size.height, 1280))
+        }.getOrNull()
+    }
+
+    private fun bgVideoFrameAt(sourceMs: Long): ByteArray? {
+        val g = bgVideoGrabber ?: return null
+        if (bgVideoDurationMs <= 0L) return null
+        val bucket = (sourceMs % bgVideoDurationMs) / 66L
+        if (bucket == lastBgVideoBucket && cachedBgVideoBgra != null) return cachedBgVideoBgra
+        lastBgVideoBucket = bucket
+        return runCatching {
+            g.setTimestamp(((sourceMs % bgVideoDurationMs) * 1000L).coerceAtLeast(0L))
+            val frame = g.grabImage() ?: return cachedBgVideoBgra
+            val px = VideoSource.copyPixels(frame)
+            val img = VideoSource.toSkiaImage(px, frame.imageWidth, frame.imageHeight, frame.imageStride)
+            img.use { rasterizeCenterCrop(it) }.also { cachedBgVideoBgra = it }
+        }.getOrElse { cachedBgVideoBgra }
+    }
+
+    private fun rasterizeCenterCrop(src: Image): ByteArray {
+        val bmp = Bitmap().apply { allocPixels(workInfo) }
+        Canvas(bmp).use { c ->
+            c.clear(0xFF000000.toInt())
+            val srcAspect = src.width.toFloat() / src.height.coerceAtLeast(1)
+            val dstAspect = w / h
+            val srcRect = if (srcAspect > dstAspect) {
+                val cw = src.height * dstAspect
+                val x0 = (src.width - cw) / 2f
+                Rect.makeXYWH(x0, 0f, cw, src.height.toFloat())
+            } else {
+                val ch = src.width / dstAspect
+                val y0 = (src.height - ch) / 2f
+                Rect.makeXYWH(0f, y0, src.width.toFloat(), ch)
+            }
+            c.drawImageRect(src, srcRect, Rect.makeWH(w, h), sampling, null, true)
+        }
+        val bytes = bmp.readPixels(workInfo, size.width * 4, 0, 0) ?: ByteArray(size.width * size.height * 4)
+        bmp.close()
+        return bytes
+    }
+
+    private fun updateVideoPaint(filterConfig: FilterConfig, gradeConfig: ColorGradeConfig, blurConfig: BlurConfig) {
+        if (filterConfig != cachedFilter || gradeConfig != cachedGrade) {
             cachedFilter = filterConfig
+            cachedGrade = gradeConfig
             activeColorFilter?.close()
-            activeColorFilter = FilterMath.colorMatrix(filterConfig)?.let { matrix ->
-                val m = matrix.copyOf()
-                for (i in intArrayOf(4, 9, 14, 19)) m[i] = m[i] / 255f // Skia: Offsets im Bereich 0–1
-                ColorFilter.makeMatrix(ColorMatrix(m))
+            // Bei aktiviertem Color Grading läuft die volle 33³-3D-LUT pixelgenau nach dem Video-Draw
+            activeColorFilter = if (gradeConfig.isNeutral()) {
+                FilterMath.colorMatrix(filterConfig)?.let { matrix ->
+                    val m = matrix.copyOf()
+                    for (i in intArrayOf(4, 9, 14, 19)) m[i] = m[i] / 255f // Skia: Offsets im Bereich 0–1
+                    ColorFilter.makeMatrix(ColorMatrix(m))
+                }
+            } else {
+                null
             }
             videoPaint.colorFilter = activeColorFilter
         }
@@ -116,8 +209,54 @@ class DesktopFrameRenderer(
     fun render(source: Image, sourceMs: Long): ByteArray {
         val t = project.transformAt(sourceMs)
         val activeFilter = project.filterAt(sourceMs)
+        val activeGrade = project.colorGradeAt(sourceMs)
         val activeBlur = project.blurAt(sourceMs)
-        updateVideoPaint(activeFilter, activeBlur)
+        updateVideoPaint(activeFilter, activeGrade, activeBlur)
+
+        val needBg = project.background.mode != BackgroundMode.OFF
+        val compiledLut = if (!activeGrade.isNeutral()) {
+            ColorGrading.compileLut(activeFilter, activeGrade, project.customLuts, size = 33)
+        } else {
+            null
+        }
+
+        // Video in Ausgabepuffer aufbereiten (optional Hintergrund-Austausch & 3D-LUT)
+        val preparedSource: Image? = if (needBg || compiledLut != null) {
+            workCanvas.clear(0xFF000000.toInt())
+            drawVideoOnCanvas(workCanvas, source, Paint())
+            val fgBytes = workBitmap.readPixels(workInfo, size.width * 4, 0, 0)
+                ?: ByteArray(size.width * size.height * 4)
+            val afterBg = if (needBg) {
+                val bgBytes = if (project.background.fillType == BackgroundFillType.VIDEO) {
+                    bgVideoFrameAt(sourceMs)
+                } else {
+                    staticBgBgra
+                }
+                val aiMask = if (project.background.mode.usesAiMask()) {
+                    aiSegmenter?.segmentBgra(fgBytes, size.width, size.height)
+                } else {
+                    null
+                }
+                val (comp, nextMask) = BackgroundCompositor.compositeBgraFrame(
+                    fgBgra = fgBytes,
+                    bgBgra = bgBytes,
+                    width = size.width,
+                    height = size.height,
+                    config = project.background,
+                    aiMask = aiMask,
+                    prevMask = prevBgMask,
+                )
+                prevBgMask = nextMask
+                comp
+            } else {
+                fgBytes
+            }
+            compiledLut?.applyToBgraInPlace(afterBg, size.width, size.height)
+            Image.makeRaster(workInfo, afterBg, size.width * 4)
+        } else {
+            null
+        }
+
         canvas.clear(0xFF000000.toInt())
 
         // Wie die Vorschau: Video und Zuschnitt-Maske liegen gemeinsam im verschobenen/gezoomten/gedrehten Layer
@@ -127,8 +266,14 @@ class DesktopFrameRenderer(
         val sx = t.zoom * axisScale(t.rotationYDegrees)
         val sy = t.zoom * axisScale(t.rotationXDegrees)
         canvas.scale(sx, sy, w / 2f, h / 2f)
-        drawVideo(source)
-        drawVignette(activeFilter)
+        if (preparedSource != null) {
+            preparedSource.use {
+                canvas.drawImageRect(it, Rect.makeWH(w, h), Rect.makeWH(w, h), sampling, videoPaint, true)
+            }
+        } else {
+            drawVideo(source)
+        }
+        drawVignette(activeFilter, activeGrade.vignette)
         drawCropMask(t)
         canvas.restore()
 
@@ -142,10 +287,11 @@ class DesktopFrameRenderer(
         return bitmap.readPixels(info, size.width * 4, 0, 0) ?: ByteArray(size.width * size.height * 4)
     }
 
-    private fun drawVignette(filterConfig: FilterConfig) {
-        if (filterConfig.vignetteStrength <= 0.02f) return
-        if (filterConfig.preset == VideoFilterPreset.NONE && kotlin.math.abs(filterConfig.vignetteStrength - 0.15f) <= 0.01f) return
-        val edgeAlpha = (filterConfig.vignetteStrength * 0.75f).coerceIn(0f, 0.85f)
+    private fun drawVignette(filterConfig: FilterConfig, gradeVignette: Float = 0f) {
+        val effStrength = maxOf(filterConfig.vignetteStrength, gradeVignette)
+        if (effStrength <= 0.02f) return
+        if (gradeVignette <= 0.02f && filterConfig.preset == VideoFilterPreset.NONE && kotlin.math.abs(filterConfig.vignetteStrength - 0.15f) <= 0.01f) return
+        val edgeAlpha = (effStrength * 0.75f).coerceIn(0f, 0.85f)
         Paint().use { paint ->
             paint.shader = Shader.makeRadialGradient(
                 w / 2f, h / 2f, maxOf(w, h) * 0.62f,
@@ -178,25 +324,27 @@ class DesktopFrameRenderer(
     }
 
     /** Video unverzerrt (mit Rand) einpassen; gedreht gespeicherte Handyvideos werden aufgerichtet. */
-    private fun drawVideo(source: Image) {
+    private fun drawVideo(source: Image) = drawVideoOnCanvas(canvas, source, videoPaint)
+
+    private fun drawVideoOnCanvas(targetCanvas: Canvas, source: Image, paint: Paint) {
         val upright = sourceRotation % 180 == 0
         val shownW = if (upright) source.width else source.height
         val shownH = if (upright) source.height else source.width
         val fit = minOf(w / shownW, h / shownH)
         val drawW = source.width * fit
         val drawH = source.height * fit
-        canvas.save()
-        canvas.translate(w / 2f, h / 2f)
-        canvas.rotate(sourceRotation.toFloat())
-        canvas.drawImageRect(
+        targetCanvas.save()
+        targetCanvas.translate(w / 2f, h / 2f)
+        targetCanvas.rotate(sourceRotation.toFloat())
+        targetCanvas.drawImageRect(
             source,
             Rect.makeWH(source.width.toFloat(), source.height.toFloat()),
             Rect.makeXYWH(-drawW / 2f, -drawH / 2f, drawW, drawH),
             sampling,
-            videoPaint,
+            paint,
             true,
         )
-        canvas.restore()
+        targetCanvas.restore()
     }
 
     private fun drawCropMask(t: CropZoomState) {
@@ -397,6 +545,10 @@ class DesktopFrameRenderer(
     private fun argb(a: Int, r: Int, g: Int, b: Int): Int = (a shl 24) or (r shl 16) or (g shl 8) or b
 
     override fun close() {
+        runCatching { aiSegmenter?.close() }
+        runCatching { bgVideoGrabber?.close() }
+        workCanvas.close()
+        workBitmap.close()
         activeColorFilter?.close()
         activeImageFilter?.close()
         videoPaint.close()

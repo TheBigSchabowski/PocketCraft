@@ -78,6 +78,9 @@ fun ToolsPanelArea(
     engine: ProjectEngine,
     isLandscape: Boolean,
     onPickCustomFont: () -> Unit,
+    onPickBackgroundImage: () -> Unit = {},
+    onPickBackgroundVideo: () -> Unit = {},
+    onPickLutFile: () -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val scope = rememberCoroutineScope()
@@ -130,6 +133,12 @@ fun ToolsPanelArea(
                     EditorToolTab.TEXT_FONTS -> TextAndFontManagerToolView(engine, onPickCustomFont)
                     EditorToolTab.EMOJIS -> EmojiStickerToolView(engine)
                     EditorToolTab.BLUR_FILTER -> FilterAndBlurToolView(engine)
+                    EditorToolTab.COLOR_GRADE -> ColorGradingPanel(engine, onPickLutFile)
+                    EditorToolTab.BACKGROUND -> BackgroundToolPanel(
+                        engine = engine,
+                        onPickBackgroundImage = onPickBackgroundImage,
+                        onPickBackgroundVideo = onPickBackgroundVideo,
+                    )
                 }
             }
         }
@@ -823,7 +832,7 @@ fun SmallActionChip(
 }
 
 @Composable
-private fun CompactSliderRow(
+internal fun CompactSliderRow(
     label: String,
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,

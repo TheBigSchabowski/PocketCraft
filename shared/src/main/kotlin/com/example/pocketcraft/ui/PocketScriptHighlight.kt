@@ -31,7 +31,7 @@ class PocketScriptSyntaxTransformation : VisualTransformation {
         RegexOption.IGNORE_CASE,
     )
     private val commandRegex = Regex(
-        """\b(?:zoom|crop|move|pan|rotate|rot|spin|flip|mirror|fade|flash|shake|kenburns|pulse|mute|unmute|volume|audio|filter|fx|blur|caption|sub|text|title|emoji|sticker|set|delete|del|clear|trim|speed|save|open|new|export|undo|redo|reset|demo|vars|unset|show|edits|autocaption)\b""",
+        """\b(?:zoom|crop|move|pan|rotate|rot|spin|flip|mirror|fade|flash|shake|kenburns|pulse|mute|unmute|volume|audio|filter|fx|blur|grade|color|colour|lut|bg|background|chroma|scopes|higgsfield|hf|ssh|remote|exposure|highlights|shadows|whites|blacks|temp|tint|vibrance|lift|gamma|gain|caption|sub|text|title|emoji|sticker|set|delete|del|clear|trim|speed|save|open|new|export|undo|redo|reset|demo|vars|unset|show|edits|autocaption)\b""",
         RegexOption.IGNORE_CASE,
     )
     private val timeNumberRegex = Regex(

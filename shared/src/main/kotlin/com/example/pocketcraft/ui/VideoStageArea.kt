@@ -7,6 +7,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -22,6 +23,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -282,7 +284,9 @@ private fun StageTopBar(
         }
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
@@ -292,12 +296,23 @@ private fun StageTopBar(
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
             TopPillButton(
                 label = "📂 Video",
                 enabled = true,
                 onClick = onPickVideo,
+            )
+            TopPillButton(
+                label = "✨ AI",
+                enabled = true,
+                highlight = engine.isHiggsfieldDialogOpen,
+                onClick = { engine.isHiggsfieldDialogOpen = true },
+            )
+            TopPillButton(
+                label = "🖥 SSH",
+                enabled = true,
+                highlight = engine.isSshDialogOpen,
+                onClick = { engine.isSshDialogOpen = true },
             )
             TopPillButton(
                 label = "⌨️ Cmd",
@@ -611,6 +626,14 @@ private fun InteractiveVideoCanvas(engine: ProjectEngine) {
                     )
                 }
             }
+        }
+
+        // 5b. Optionales Live-Video-Scopes-Overlay (Histogramm & Luma-Waveform)
+        if (engine.showVideoScopes) {
+            VideoScopesOverlay(
+                engine = engine,
+                modifier = Modifier.align(Alignment.TopStart),
+            )
         }
 
         // 5. Aktive Untertitel (Captions) mit echtem Karaoke-Farbhighlight & Eingangs-Animationen

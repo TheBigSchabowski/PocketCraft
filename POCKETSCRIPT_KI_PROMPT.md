@@ -78,6 +78,19 @@ VOLLSTÄNDIGE SPRACH-REFERENZ (POCKETSCRIPT 3.0):
 - `let favs = [🚀, ⭐, 🎉]` | `$favs[0]` | `len($favs)` | `pick($favs)`
 - `for b in beats(0..12): $b-{$b + 0,25} flash` | `for t in 0..12 step 4: ...` (`break`, `continue`)
 - `def double(x); return $x * 2; end` | Builtins: `sin()`, `cos()`, `clamp()`, `lerp()`, `timecode()`, `beat()`, `contains`
+
+8. FilmCraft Color Grading, 3D-LUTs, Hintergrund-Austausch, Studio-Matting & Integrationen
+- `grade exposure +0,5 contrast +0,2 highlights -0,3 shadows +0,4 whites +0,1 blacks -0,1`
+- `grade temp +0,3 tint -0,1 sat +0,2 vibrance +0,25 vignette 0,2`
+- `grade lift 0,04 0 -0,05` | `grade gamma 0 0,02 0` | `grade gain 0,08 0,02 -0,04` | `grade reset`
+- `0-5 grade exposure +0,6 temp +0,3` (zeitgebundenes Grading)
+- `lut kodak2383 80%` | `lut fujieterna` | `lut tealorange` | `lut goldenhour` | `lut trix400` | `lut neonnight` | `lut log709` | `lut /pfad/look.cube` | `lut off`
+- `bg subject image /pfad/hintergrund.png` | `bg subject video /pfad/loop.mp4` | `bg person blur 20` | `bg color #0A0F1E` | `bg off`
+- `bg studio maxsize 720 image /pfad/hintergrund.png` (Studio-Matting SAM 2.1 + MatAnyone auf Mac/PC/SSH-Worker; `720` oder `1080`)
+- `bg point +0,45,0,60` (positiv = behalten) | `bg point -0,80,0,50` (negativ = Störquelle wie Stativ ausschließen) | `bg points clear`
+- `bg chroma #00FF00 sim 0,28 smooth 0,12 spill 0,35` | `bg feather 0,25` | `bg threshold 0,45`
+- `scopes on` / `scopes off` (Live RGB-Histogramm & Luma-Waveform)
+- `higgsfield` (Higgsfield OAuth 2.0 & MCP-Tool-Dialog) | `ssh` (SSH Remote-Render & MacBook-Preset)
 ```
 
 ---
@@ -113,3 +126,41 @@ for b in beats(4..8, 120)
   $b-{$b + 0,2} flash
 end
 ```
+
+### Rezept 3: Studio-Hintergrund-Austausch + FilmCraft Color Grading
+```pocketscript
+clear all
+all (9:16)
+bg studio maxsize 720 image /pfad/sternenhimmel.jpg
+bg points clear
+bg point +0,45,0,60
+bg point -0,80,0,50
+grade exposure +0,15 contrast +0,15 temp -0,08 shadows +0,20 vignette 0,25
+lut kodak2383 65%
+scopes on
+```
+
+---
+
+## Headless CLI & SSH-Studio-Worker-Konfiguration
+
+Für Automatisierung, Server (Hostinger/Linux) und Remote-Rendering vom Smartphone auf einen Mac/PC:
+
+| Flag / Variable | Bedeutung |
+|---|---|
+| `--project <datei.json>` | Vollständiges PocketCraft-Projekt (inkl. Grading, LUTs, Hintergrund) |
+| `--video <datei>` | Quellvideo (mp4, mov, mkv, …) |
+| `--bg-image <bild>` | Hintergrundbild setzen (aktiviert automatisch KI-Freistellung) |
+| `--bg-mode <modus>` | `off` \| `subject` \| `person` \| `studio` \| `chroma` |
+| `--lut <datei.cube>` | `.cube` 3D-LUT laden & aktivieren |
+| `--export-pdf <datei.pdf>` | Exportiert die komplette PocketScript-Anleitung als A4-PDF |
+| `--out <datei.mp4>` | Rendert das fertige Video (ohne GUI) |
+| `POCKETCRAFT_SEGMENTER_CMD` | Eigener binärer Segmenter-Worker (`>ii` w,h + RGB → uint8-Alpha) |
+| `POCKETCRAFT_MATANYONE_PYTHON` | Python-Interpreter für `pocketcraft_matanyone_worker.py` (Auto: `~/.pocketcraft/matanyone_venv/bin/python`) |
+| `POCKETCRAFT_MODELS_DIR` | Cache-Ordner für `sam2.1_b.pt` & `yolo11n-seg.pt` (Standard: `~/.pocketcraft/models`) |
+
+Einmalige Einrichtung eines Mac-/Linux-Workers inkl. SSH-Key:
+```bash
+./scripts/setup_mac_ssh_worker.sh
+```
+Das Skript legt `~/.pocketcraft/` (`bin/pocketcraft`, `lib/pocketcraft-desktop.jar`, `scripts/pocketcraft_matanyone_worker.py`, `matanyone_venv`, `models/`) an und gibt die benötigten Verbindungsdaten für den **SSH Remote-Render**-Dialog in der App aus.

@@ -43,6 +43,7 @@ dependencies {
     }
     runtimeOnly("org.bytedeco:javacpp:${libs.versions.javacv.get()}:$nativeClassifier")
     runtimeOnly("org.bytedeco:ffmpeg:${libs.versions.ffmpeg.get()}:$nativeClassifier")
+    implementation(libs.mwiede.jsch)
 
     testImplementation(kotlin("test"))
 }
@@ -67,7 +68,7 @@ compose.desktop {
             packageVersion = libs.versions.app.get()
             description = "PocketCraft – Videoschnitt mit PocketScript"
             vendor = "PocketCraft"
-            modules("java.instrument", "java.management", "java.prefs", "jdk.unsupported")
+            modules("java.instrument", "java.management", "java.prefs", "jdk.unsupported", "jdk.crypto.ec", "java.logging")
 
             macOS {
                 bundleID = "com.example.pocketcraft"

@@ -31,6 +31,12 @@ data class VideoProject(
     val aspectRatio: AspectRatioPreset = AspectRatioPreset.PORTRAIT_9_16,
     val transform: CropZoomState = CropZoomState(),
     val filter: FilterConfig = FilterConfig(),
+    /** FilmCraft-inspiriertes Color Grading (Belichtung, Kurven/Töne, Lift/Gamma/Gain, 3D-LUTs). */
+    val colorGrade: ColorGradeConfig = ColorGradeConfig(),
+    /** Importierte `.cube` 3D-LUT-Dateien dieses Projekts. */
+    val customLuts: List<CustomLutEntry> = emptyList(),
+    /** Hybrider Hintergrund-Austausch (KI-Freistellung & Chroma-Key mit Bild/Video/Farbe/Bokeh). */
+    val background: BackgroundConfig = BackgroundConfig(),
     val blur: BlurConfig = BlurConfig(),
     val timedFormatSpans: List<TimedFormatSpan> = emptyList(),
     val cutMarkers: List<CutMarker> = emptyList(),
@@ -186,6 +192,12 @@ data class VideoProject(
     fun filterAt(atMs: Long): FilterConfig {
         val span = activeSpansAt(atMs) { it.filterPreset != null }.lastOrNull()
         return if (span?.filterPreset != null) filter.copy(preset = span.filterPreset) else filter
+    }
+
+    /** Zum Zeitpunkt [atMs] aktives Color Grading (global oder aus zeitgebundenem Span). */
+    fun colorGradeAt(atMs: Long): ColorGradeConfig {
+        val span = activeSpansAt(atMs) { it.colorGrade != null }.lastOrNull()
+        return span?.colorGrade ?: colorGrade
     }
 
     /** Zum Zeitpunkt [atMs] aktive Unschärfe (globaler [blur] oder zeitgebundener Span-Blur). */
@@ -428,6 +440,7 @@ data class TimedFormatSpan(
     val rotationYDegrees: Float? = null,
     val rotationYEndDegrees: Float? = null,
     val filterPreset: VideoFilterPreset? = null,
+    val colorGrade: ColorGradeConfig? = null,
     val blurRadiusPx: Float? = null,
     val blurMode: BlurMode? = null,
     /** Easing curve applied to animated zoom/pan/rotation/fade/audio inside this span. */
@@ -467,6 +480,7 @@ data class TimedFormatSpan(
         rotationXDegrees != null ||
         rotationYDegrees != null ||
         filterPreset != null ||
+        colorGrade != null ||
         blurRadiusPx != null ||
         blurMode != null ||
         fadeFromAlpha != null ||
@@ -581,6 +595,158 @@ data class FilterConfig(
     val contrastMultiplier: Float = 1.0f,
     val saturationMultiplier: Float = 1.0f,
     val vignetteStrength: Float = 0.15f,
+)
+
+/**
+ * Eingebaute prozedurale Film-LUTs (inspiriert von FilmCraft Color Grading).
+ * Funktionieren plattformübergreifend auf Android, Desktop und Headless-Servern ohne Zusatzdateien.
+ */
+@Serializable
+enum class BuiltInLut(val id: String, val displayName: String, val category: String) {
+    NONE("none", "Keine LUT", "Standard"),
+    KODAK_2383("kodak2383", "Kodak 2383 Film", "Film"),
+    FUJI_ETERNA("fujieterna", "Fuji Eterna Soft", "Film"),
+    TEAL_ORANGE_PRO("tealorange", "Cinema Teal & Orange", "Kino"),
+    GOLDEN_HOUR("goldenhour", "Golden Hour", "Warm"),
+    NOIR_TRIX("trix400", "Tri-X 400 S/W", "Monochrom"),
+    NEON_NIGHT("neonnight", "Neon Night", "Musik"),
+    CLEAN_LOG_REC709("log709", "Log → Rec.709", "Technisch");
+
+    companion object {
+        fun fromIdOrName(query: String): BuiltInLut? {
+            val q = query.trim().lowercase().replace(Regex("[^a-z0-9]"), "")
+            return entries.firstOrNull {
+                val idClean = it.id.lowercase().replace(Regex("[^a-z0-9]"), "")
+                val nameClean = it.displayName.lowercase().replace(Regex("[^a-z0-9]"), "")
+                idClean == q || nameClean == q || nameClean.contains(q)
+            }
+        }
+    }
+}
+
+/**
+ * Vom Nutzer importierte `.cube` 3D-LUT-Datei (z.B. aus DaVinci Resolve / FilmCraft / Premiere).
+ */
+@Serializable
+data class CustomLutEntry(
+    val id: String,
+    val displayName: String,
+    val filePath: String,
+)
+
+/**
+ * FilmCraft-inspiriertes Color Grading:
+ * - Basis-Belichtung & Tonwertkorrektur (Exposure, Contrast, Highlights, Shadows, Whites, Blacks)
+ * - Weißabgleich (Temperature, Tint) & Farbsättigung (Saturation, Vibrance)
+ * - 3-Wege Color Wheels: Lift (Schatten), Gamma (Mitten), Gain (Lichter)
+ * - Optionale eingebaute oder `.cube` 3D-LUT samt Intensität & Vignette
+ */
+@Serializable
+data class ColorGradeConfig(
+    val exposure: Float = 0f,
+    val contrast: Float = 0f,
+    val highlights: Float = 0f,
+    val shadows: Float = 0f,
+    val whites: Float = 0f,
+    val blacks: Float = 0f,
+    val temperature: Float = 0f,
+    val tint: Float = 0f,
+    val saturation: Float = 0f,
+    val vibrance: Float = 0f,
+    val liftR: Float = 0f,
+    val liftG: Float = 0f,
+    val liftB: Float = 0f,
+    val gammaR: Float = 0f,
+    val gammaG: Float = 0f,
+    val gammaB: Float = 0f,
+    val gainR: Float = 0f,
+    val gainG: Float = 0f,
+    val gainB: Float = 0f,
+    val lutId: String? = null,
+    val lutIntensity: Float = 1.0f,
+    val vignette: Float = 0f,
+) {
+    /** `true`, falls keinerlei Color-Grading-Parameter oder LUT aktiv sind. */
+    fun isNeutral(): Boolean {
+        val eps = 0.002f
+        val hasLut = !lutId.isNullOrBlank() && lutId != BuiltInLut.NONE.id && lutIntensity > eps
+        return !hasLut &&
+            kotlin.math.abs(exposure) < eps &&
+            kotlin.math.abs(contrast) < eps &&
+            kotlin.math.abs(highlights) < eps &&
+            kotlin.math.abs(shadows) < eps &&
+            kotlin.math.abs(whites) < eps &&
+            kotlin.math.abs(blacks) < eps &&
+            kotlin.math.abs(temperature) < eps &&
+            kotlin.math.abs(tint) < eps &&
+            kotlin.math.abs(saturation) < eps &&
+            kotlin.math.abs(vibrance) < eps &&
+            kotlin.math.abs(liftR) < eps && kotlin.math.abs(liftG) < eps && kotlin.math.abs(liftB) < eps &&
+            kotlin.math.abs(gammaR) < eps && kotlin.math.abs(gammaG) < eps && kotlin.math.abs(gammaB) < eps &&
+            kotlin.math.abs(gainR) < eps && kotlin.math.abs(gainG) < eps && kotlin.math.abs(gainB) < eps &&
+            vignette < eps
+    }
+}
+
+/**
+ * Freistellungs-Modus für den hybriden Hintergrund-Austausch.
+ * - [AI_SUBJECT]: Stellt das Hauptmotiv frei (ideal für Gitarrist + Gitarre zusammen!).
+ * - [AI_PERSON]: Klassische Personen-/Selfie-Segmentierung (schnell & offline-gebündelt).
+ * - [AI_STUDIO]: Studio-Video-Matting (SAM 2.1 + MatAnyone auf Mac/PC/SSH-Worker; auf Android
+ *   automatischer KI-Motiv-Fallback für flüssige Vorschau).
+ * - [CHROMA_KEY]: Farbbasiertes Auskeyen (Green-/Bluescreen oder jede andere Farbe).
+ */
+@Serializable
+enum class BackgroundMode(val id: String, val label: String) {
+    OFF("off", "Aus"),
+    AI_SUBJECT("subject", "KI Motiv (Person+Gitarre)"),
+    AI_PERSON("person", "KI Person"),
+    AI_STUDIO("studio", "Studio (MatAnyone)"),
+    CHROMA_KEY("chroma", "Chroma-Key");
+
+    /** `true`, falls der Modus eine KI-Segmentierungsmaske (statt reinem Chroma-Key) nutzt. */
+    fun usesAiMask(): Boolean = this == AI_SUBJECT || this == AI_PERSON || this == AI_STUDIO
+}
+
+/**
+ * Optionale Punkt-Hinweise (`0..1` normiert) für den SAM-2.1-Seed-Frame im Studio-Matting.
+ * Positive Punkte markieren das Motiv, negative Punkte schließen Stative/Störquellen aus.
+ */
+@Serializable
+data class StudioMaskPoint(
+    val x: Float,
+    val y: Float,
+    val positive: Boolean = true,
+)
+
+/** Art des Ersatz-Hintergrunds hinter dem freigestellten Motiv. */
+@Serializable
+enum class BackgroundFillType(val id: String, val label: String) {
+    IMAGE("image", "Bild"),
+    VIDEO("video", "Video"),
+    SOLID_COLOR("color", "Farbe"),
+    BLUR_ORIGINAL("blur", "Hintergrund-Bokeh"),
+}
+
+/**
+ * Vollständige Konfiguration für den Hintergrund-Austausch.
+ */
+@Serializable
+data class BackgroundConfig(
+    val mode: BackgroundMode = BackgroundMode.OFF,
+    val fillType: BackgroundFillType = BackgroundFillType.IMAGE,
+    val imagePath: String? = null,
+    val videoPath: String? = null,
+    val colorArgb: Long = 0xFF0A0F1E,
+    val chromaColorArgb: Long = 0xFF00FF00,
+    val chromaSimilarity: Float = 0.28f,
+    val chromaSmoothness: Float = 0.12f,
+    val chromaSpill: Float = 0.35f,
+    val maskThreshold: Float = 0.45f,
+    val edgeFeather: Float = 0.25f,
+    val bgBlurPx: Float = 0f,
+    val studioPoints: List<StudioMaskPoint> = emptyList(),
+    val studioMaxSize: Int = 720,
 )
 
 /**

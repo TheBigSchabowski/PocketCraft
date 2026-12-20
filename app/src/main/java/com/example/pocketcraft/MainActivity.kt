@@ -19,6 +19,9 @@ import com.example.pocketcraft.engine.FontRegistry
 import com.example.pocketcraft.engine.ProjectEngine
 import com.example.pocketcraft.engine.ProjectStore
 import com.example.pocketcraft.engine.VideoExporter
+import com.example.pocketcraft.integrations.HiggsfieldClient
+import com.example.pocketcraft.integrations.SshRemoteRenderer
+import com.example.pocketcraft.integrations.SshRenderProfile
 import java.io.File
 import com.example.pocketcraft.ui.PocketCraftApp
 import kotlinx.coroutines.launch
@@ -42,6 +45,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        handleIncomingOAuthIntent(intent)
         if (sharedEngine.projectStore == null) {
             sharedEngine.projectStore = ProjectStore(File(filesDir, "projects"))
             // Beim ersten Start des Prozesses das zuletzt geöffnete Projekt wiederherstellen
@@ -92,6 +96,104 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            // Dateiwähler für Hintergrundbild (kopiert dauerhaft nach filesDir/assets/)
+            val bgImagePicker = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    val rawName = resolveDisplayName(uri) ?: "background.png"
+                    val copied = copyUriToAssets(uri, rawName, "bg_img")
+                    if (copied != null) {
+                        sharedEngine.setBackgroundImage(copied.absolutePath)
+                        sharedEngine.statusBanner = "✓ Hintergrundbild gesetzt: $rawName"
+                    } else {
+                        sharedEngine.statusBanner = "Hintergrundbild konnte nicht gelesen werden."
+                    }
+                }
+            }
+
+            // Dateiwähler für Hintergrundvideo (dauerhafte Leseberechtigung)
+            val bgVideoPicker = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    try {
+                        contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    } catch (_: SecurityException) {
+                    }
+                    val rawName = resolveDisplayName(uri) ?: "background.mp4"
+                    sharedEngine.setBackgroundVideo(uri.toString())
+                    sharedEngine.statusBanner = "✓ Hintergrundvideo gesetzt: $rawName"
+                }
+            }
+
+            // Dateiwähler für eigene .cube 3D-LUTs
+            val lutPicker = rememberLauncherForActivityResult(
+                contract = ActivityResultContracts.OpenDocument(),
+            ) { uri: Uri? ->
+                if (uri != null) {
+                    val rawName = resolveDisplayName(uri) ?: "custom.cube"
+                    val copied = copyUriToAssets(uri, rawName, "lut")
+                    if (copied != null) {
+                        val entry = sharedEngine.registerCustomLut(rawName.substringBeforeLast('.'), copied.absolutePath)
+                        sharedEngine.statusBanner = "✓ 3D-LUT '${entry.displayName}' geladen!"
+                    } else {
+                        sharedEngine.statusBanner = ".cube LUT konnte nicht gelesen werden."
+                    }
+                }
+            }
+
+            val remoteExportAction: (SshRenderProfile) -> Unit = remoteAction@{ profile ->
+                if (sharedEngine.exportProgress != null) {
+                    sharedEngine.statusBanner = "Export läuft bereits (${sharedEngine.exportProgress}%)…"
+                    return@remoteAction
+                }
+                if (sharedEngine.project.videoUri == null) {
+                    sharedEngine.statusBanner = "Lade zuerst ein Video über 📂 Video."
+                    return@remoteAction
+                }
+                sharedEngine.isPlaying = false
+                sharedEngine.autosave()
+                sharedEngine.exportProgress = 0
+                sharedEngine.sshStatusMessage = "Starte SSH-Upload zu ${profile.host}…"
+                sharedEngine.statusBanner = "SSH Remote-Render läuft (${profile.name})…"
+                scope.launch {
+                    val outTmp = File(cacheDir, "ssh_result_${System.currentTimeMillis()}.mp4")
+                    val res = try {
+                        SshRemoteRenderer.renderRemotely(
+                            profile = profile,
+                            project = sharedEngine.project,
+                            platform = platform,
+                            outputFile = outTmp,
+                            onStatus = { msg ->
+                                sharedEngine.sshStatusMessage = msg
+                                sharedEngine.statusBanner = msg
+                            },
+                            onProgress = { pct -> sharedEngine.exportProgress = pct },
+                        )
+                    } finally {
+                        sharedEngine.exportProgress = null
+                    }
+                    res.onSuccess { mp4 ->
+                        when (val pub = VideoExporter.publishExistingFileToGallery(context, mp4, sharedEngine.project.title)) {
+                            is VideoExporter.Outcome.Success -> {
+                                sharedEngine.statusBanner = "✓ SSH-Render in Google Fotos gespeichert (${pub.displayPath})"
+                                pub.uri?.let { uri ->
+                                    sharedEngine.bannerAction = ProjectEngine.BannerAction("▶ In Fotos ansehen") {
+                                        openExportedVideo(uri)
+                                    }
+                                }
+                            }
+                            is VideoExporter.Outcome.Failure -> sharedEngine.statusBanner = pub.message
+                        }
+                        mp4.delete()
+                    }.onFailure { err ->
+                        sharedEngine.sshStatusMessage = "⚠ ${err.message}"
+                        sharedEngine.statusBanner = "⚠ SSH-Render fehlgeschlagen: ${err.message}"
+                    }
+                }
+            }
+
             val exportAction: () -> Unit = exportAction@{
                 if (sharedEngine.exportProgress != null) {
                     sharedEngine.statusBanner = "Export läuft bereits (${sharedEngine.exportProgress}%)…"
@@ -138,7 +240,17 @@ class MainActivity : ComponentActivity() {
                     val mimeTypes = arrayOf("font/*", "application/x-font-ttf", "application/x-font-otf")
                     fontPicker.launch(mimeTypes)
                 },
+                onPickBackgroundImage = {
+                    bgImagePicker.launch(arrayOf("image/*"))
+                },
+                onPickBackgroundVideo = {
+                    bgVideoPicker.launch(arrayOf("video/*"))
+                },
+                onPickLutFile = {
+                    lutPicker.launch(arrayOf("*/*"))
+                },
                 onExportVideo = exportAction,
+                onRemoteExport = remoteExportAction,
             )
         }
     }
@@ -161,6 +273,19 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingOAuthIntent(intent)
+    }
+
+    private fun handleIncomingOAuthIntent(intent: Intent?) {
+        val url = intent?.data?.toString() ?: return
+        if (url.startsWith("pocketcraft://oauth", ignoreCase = true)) {
+            HiggsfieldClient.handleOAuthRedirectUrl(url)
+        }
+    }
+
     override fun onStop() {
         super.onStop()
         sharedEngine.isPlaying = false
@@ -178,6 +303,16 @@ class MainActivity : ComponentActivity() {
             null
         }
     }
+
+    private fun copyUriToAssets(uri: Uri, rawName: String, folder: String): File? = runCatching {
+        val dir = File(filesDir, "assets/$folder").apply { mkdirs() }
+        val safeName = rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val dest = File(dir, "${System.currentTimeMillis()}_$safeName")
+        contentResolver.openInputStream(uri)?.use { input ->
+            dest.outputStream().use { output -> input.copyTo(output) }
+        } ?: return null
+        dest.takeIf { it.length() > 0L }
+    }.getOrNull()
 
     private fun resolveDisplayName(uri: Uri): String? {
         return try {

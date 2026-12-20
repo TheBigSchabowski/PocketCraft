@@ -1,6 +1,6 @@
 # PocketCraft
 
-Videoschnitt mit **PocketScript 3.0** – einer logischen, strengen Befehls- und Programmiersprache für schnelle Schnitte (inkl. Easing, Fades, 2D/3D-Achsendrehung, Beat-Sync, Karaoke, Audio-Fades & Live-Syntax-Highlighting).
+Videoschnitt mit **PocketScript 3.0**, **FilmCraft-Color-Grading** (3D-LUTs, Color Wheels, Live-Scopes), **hybriden Hintergrund-Ersatz** (On-Device KI, Chroma-Key & **Studio-Matting mit SAM 2.1 + MatAnyone**), **Higgsfield MCP** (OAuth 2.0) und **SSH Remote-Render** (PC, MacBook, Hostinger).
 Läuft auf **Android**, **macOS** und **Linux**.
 
 ```
@@ -35,9 +35,10 @@ Die vollständige Anleitung steckt in der App (📄-Knopf oder Befehl `pdf`).
 
 | Ordner | Inhalt |
 |---|---|
-| `shared/` | Gemeinsamer Code: Projektmodell, Engine, PocketScript, Oberfläche (Compose) |
-| `app/` | Android-App (Player, Export über Media3, Spracherkennung) |
-| `desktop/` | Desktop-App für macOS / Linux (Player und Export über FFmpeg, wird mitgeliefert) |
+| `shared/` | Gemeinsamer Code: Projektmodell, Engine, Color Grading, Compositor, Higgsfield/SSH, PocketScript, Oberfläche (Compose) |
+| `app/` | Android-App (Player, Export über Media3, ML Kit Segmentierung, OAuth Deep-Link) |
+| `desktop/` | Desktop-App & Headless-CLI für macOS / Linux (Player & Export über FFmpeg, MatAnyone-/rembg-Worker) |
+| `scripts/` | Persistenter Studio-Matting-Worker (`pocketcraft_matanyone_worker.py`) & Mac-/Linux-SSH-Setup (`setup_mac_ssh_worker.sh`) |
 
 `shared/` ist kein eigenes Modul – der Ordner wird von `:app` und `:desktop` jeweils mitkompiliert.
 Was sich zwischen den Plattformen unterscheidet, steht in `shared/…/platform/PlatformHooks.kt`.
@@ -59,9 +60,20 @@ Was sich zwischen den Plattformen unterscheidet, steht in `shared/…/platform/P
   Rechnern überschreiben: `-Dorg.gradle.java.home=/usr/lib/jvm/java-21-openjdk-amd64`.
 - Ohne Android SDK wird `:app` automatisch übersprungen, sodass ein Linux-Server die Desktop-Pakete bauen kann.
 
-## Desktop ohne Fenster
+## Desktop ohne Fenster & SSH-Studio-Worker
 
 ```bash
 PocketCraft --video urlaub.mp4 --script schnitt.pocket --out fertig.mp4
 PocketCraft --video urlaub.mp4 --run "all (1:1); 0-3 set caption: Hallo.gold" --out fertig.mp4
+PocketCraft --project job/project.json --out job/output.mp4
+PocketCraft --video gitarre.mp4 --bg-image sterne.jpg --bg-mode studio --lut kodak2383 --out fertig.mp4
+PocketCraft --export-pdf PocketScript_Anleitung.pdf
 ```
+
+Für **Studio-Qualität (SAM 2.1 + MatAnyone)** auf dem eigenen MacBook (Apple Silicon MPS) oder Linux-PC/Server:
+
+```bash
+./scripts/setup_mac_ssh_worker.sh
+```
+
+Richtet `~/.pocketcraft/` (`bin/pocketcraft`, `lib/pocketcraft-desktop.jar`, `matanyone_venv`, `scripts/`, `models/`) ein und bereitet die SSH-Key-Anmeldung vor (auf macOS zusätzlich *Systemeinstellungen → Allgemein → Teilen → Entfernte Anmeldung* aktivieren).

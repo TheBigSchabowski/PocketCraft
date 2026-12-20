@@ -6,15 +6,22 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import com.example.pocketcraft.model.AspectRatioPreset
+import com.example.pocketcraft.model.BackgroundConfig
+import com.example.pocketcraft.model.BackgroundFillType
+import com.example.pocketcraft.model.BackgroundMode
 import com.example.pocketcraft.model.BlurConfig
 import com.example.pocketcraft.model.BlurMode
 import com.example.pocketcraft.model.BuiltInFont
+import com.example.pocketcraft.model.BuiltInLut
 import com.example.pocketcraft.model.CanvasOverlay
+import com.example.pocketcraft.model.ColorGradeConfig
 import com.example.pocketcraft.model.CropZoomState
 import com.example.pocketcraft.model.CustomFontEntry
+import com.example.pocketcraft.model.CustomLutEntry
 import com.example.pocketcraft.model.FilterConfig
 import com.example.pocketcraft.model.OverlayKind
 import com.example.pocketcraft.model.RemovedRange
+import com.example.pocketcraft.model.StudioMaskPoint
 import com.example.pocketcraft.model.SubtitleSegment
 import com.example.pocketcraft.model.VideoFilterPreset
 import com.example.pocketcraft.model.VideoProject
@@ -41,6 +48,8 @@ enum class EditorToolTab(val id: String, val label: String, val iconSymbol: Stri
     TEXT_FONTS("text", "Text & Fonts", "🔤"),
     EMOJIS("emojis", "Emojis", "😎"),
     BLUR_FILTER("fx", "Filter & Blur", "🎨"),
+    COLOR_GRADE("grade", "Color", "🎞️"),
+    BACKGROUND("bg", "Hintergrund", "🪄"),
 }
 
 /**
@@ -79,6 +88,21 @@ class ProjectEngine(initialProject: VideoProject = VideoProject()) {
 
     /** Ob die PDF-Anleitung für PocketScript gerade als Vorschau-Dialog geöffnet ist. */
     var isPdfManualOpen by mutableStateOf(false)
+
+    /** Live-Video-Scopes (Histogramm & Waveform) in der Vorschau ein-/ausblenden. */
+    var showVideoScopes by mutableStateOf(false)
+
+    /** Zuletzt berechnete Live-Scope-Daten (von Android- oder Desktop-Vorschau aktualisiert). */
+    var latestScopes by mutableStateOf<VideoScopeData?>(null)
+
+    /** Ob der Higgsfield-Account-/MCP-Dialog geöffnet ist. */
+    var isHiggsfieldDialogOpen by mutableStateOf(false)
+
+    /** Ob der SSH-Remote-Render-Dialog geöffnet ist. */
+    var isSshDialogOpen by mutableStateOf(false)
+
+    /** Laufender Statushinweis im SSH-Dialog. */
+    var sshStatusMessage by mutableStateOf<String?>(null)
 
     /** Variablen und Funktionen aus PocketScript (`let x = 3`, `def …`) – gelten bis zum App-Ende. */
     val scriptEnv = ScriptEnvironment()
@@ -680,6 +704,105 @@ class ProjectEngine(initialProject: VideoProject = VideoProject()) {
         }
     }
 
+    /** Aktuelles Color Grading zum Zeitpunkt [atMs]. */
+    fun currentColorGrade(atMs: Long = playheadMs): ColorGradeConfig = project.colorGradeAt(atMs)
+
+    /** Aktualisiert FilmCraft-Color-Grading-Regler (mit Undo-Coalescing beim Ziehen). */
+    fun updateColorGrade(
+        description: String = "Color Grading angepasst",
+        coalesceKey: String? = "grade",
+        transform: (ColorGradeConfig) -> ColorGradeConfig,
+    ) {
+        commitChange(description, coalesceKey = coalesceKey) { p ->
+            p.copy(colorGrade = transform(p.colorGrade))
+        }
+    }
+
+    /** Setzt alle Color-Grading-Regler und aktive LUT auf neutral zurück. */
+    fun resetColorGrade() {
+        commitChange("Color Grading zurückgesetzt") { p ->
+            p.copy(colorGrade = ColorGradeConfig())
+        }
+    }
+
+    /** Setzt eine eingebaute oder benutzerdefinierte `.cube`-LUT samt Intensität. */
+    fun setLut(lutId: String?, intensity: Float = project.colorGrade.lutIntensity) {
+        val label = when {
+            lutId.isNullOrBlank() || lutId == BuiltInLut.NONE.id -> "Keine LUT"
+            else -> BuiltInLut.entries.firstOrNull { it.id == lutId }?.displayName
+                ?: project.customLuts.firstOrNull { it.id == lutId }?.displayName
+                ?: lutId.substringAfterLast('/').substringAfterLast('\\').substringBeforeLast('.')
+        }
+        commitChange("LUT: $label") { p ->
+            p.copy(
+                colorGrade = p.colorGrade.copy(
+                    lutId = if (lutId == BuiltInLut.NONE.id) null else lutId,
+                    lutIntensity = intensity.coerceIn(0f, 1f),
+                ),
+            )
+        }
+    }
+
+    /** Registriert eine importierte `.cube` 3D-LUT im Projekt und aktiviert sie sofort. */
+    fun registerCustomLut(displayName: String, filePath: String): CustomLutEntry {
+        val cleanId = "lut_${displayName.lowercase().replace(Regex("[^a-z0-9]"), "_")}_${project.customLuts.size + 1}"
+        val entry = CustomLutEntry(id = cleanId, displayName = displayName, filePath = filePath)
+        commitChange("LUT importiert: $displayName") { p ->
+            p.copy(
+                customLuts = p.customLuts + entry,
+                colorGrade = p.colorGrade.copy(lutId = cleanId, lutIntensity = 1.0f),
+            )
+        }
+        return entry
+    }
+
+    /** Aktualisiert Einstellungen des hybriden Hintergrund-Austauschs. */
+    fun updateBackground(
+        description: String = "Hintergrund angepasst",
+        coalesceKey: String? = "bg",
+        transform: (BackgroundConfig) -> BackgroundConfig,
+    ) {
+        commitChange(description, coalesceKey = coalesceKey) { p ->
+            p.copy(background = transform(p.background))
+        }
+    }
+
+    /** Setzt ein Hintergrundbild und aktiviert bei Bedarf automatisch KI-Motiv-Freistellung. */
+    fun setBackgroundImage(path: String, autoEnableMode: Boolean = true) {
+        commitChange("Hintergrundbild gesetzt") { p ->
+            val mode = if (autoEnableMode && p.background.mode == BackgroundMode.OFF) {
+                BackgroundMode.AI_SUBJECT
+            } else {
+                p.background.mode
+            }
+            p.copy(
+                background = p.background.copy(
+                    mode = mode,
+                    fillType = BackgroundFillType.IMAGE,
+                    imagePath = path,
+                ),
+            )
+        }
+    }
+
+    /** Setzt ein Hintergrundvideo und aktiviert bei Bedarf automatisch KI-Motiv-Freistellung. */
+    fun setBackgroundVideo(path: String, autoEnableMode: Boolean = true) {
+        commitChange("Hintergrundvideo gesetzt") { p ->
+            val mode = if (autoEnableMode && p.background.mode == BackgroundMode.OFF) {
+                BackgroundMode.AI_SUBJECT
+            } else {
+                p.background.mode
+            }
+            p.copy(
+                background = p.background.copy(
+                    mode = mode,
+                    fillType = BackgroundFillType.VIDEO,
+                    videoPath = path,
+                ),
+            )
+        }
+    }
+
     fun addTextOverlay(
         text: String,
         fontId: String = project.activeFontId,
@@ -1040,6 +1163,43 @@ class ProjectEngine(initialProject: VideoProject = VideoProject()) {
             "pdf", "manual", "anleitung", "handbuch" -> {
                 isPdfManualOpen = true
                 resultMessage = "PocketScript PDF-Anleitung geöffnet."
+            }
+
+            "grade", "color", "colour" -> {
+                val res = executeGradeCommand(args)
+                resultMessage = res.first
+                isError = res.second
+            }
+
+            "lut" -> {
+                val res = executeLutCommand(args)
+                resultMessage = res.first
+                isError = res.second
+            }
+
+            "bg", "background", "hintergrund" -> {
+                val res = executeBackgroundCommand(trimmed.drop(tokens.first().length).trim())
+                resultMessage = res.first
+                isError = res.second
+            }
+
+            "scopes", "scope" -> {
+                when (args.firstOrNull()?.lowercase()) {
+                    "on", "an", "ein", "true" -> showVideoScopes = true
+                    "off", "aus", "false" -> showVideoScopes = false
+                    else -> showVideoScopes = !showVideoScopes
+                }
+                resultMessage = if (showVideoScopes) "Live-Video-Scopes aktiviert." else "Live-Video-Scopes ausgeblendet."
+            }
+
+            "higgsfield", "hf" -> {
+                isHiggsfieldDialogOpen = true
+                resultMessage = "Higgsfield MCP-Dialog geöffnet."
+            }
+
+            "ssh", "remote" -> {
+                isSshDialogOpen = true
+                resultMessage = "SSH Remote-Render-Dialog geöffnet."
             }
 
             "ki", "prompt", "kiprompt" -> {
@@ -1541,7 +1701,260 @@ class ProjectEngine(initialProject: VideoProject = VideoProject()) {
         return if (edgeSummary.isEmpty()) baseRatio else "$baseRatio · $edgeSummary"
     }
 
+    /** Verarbeitet `grade ...` Befehle (FilmCraft Color Grading). */
+    internal fun executeGradeCommand(args: List<String>): Pair<String, Boolean> {
+        if (args.isEmpty()) {
+            return "Syntax: grade exposure +0,5 contrast +0,2 temp +0,3 tint -0,1 shadows +0,4 highlights -0,3 sat +0,2 vibrance +0,3 vignette 0,25 | lift r g b | gamma r g b | gain r g b | reset" to true
+        }
+        val first = args.first().lowercase()
+        if (first in listOf("reset", "off", "clear", "zurück")) {
+            resetColorGrade()
+            return "Color Grading auf neutral zurückgesetzt." to false
+        }
+        val updated = parseColorGradeTokens(args, project.colorGrade)
+            ?: return "Ungültige grade-Parameter '${args.joinToString(" ")}'. Beispiel: grade exposure +0,5 temp +0,3 sat +0,2" to true
+        commitChange("Color Grading (Befehl)") { p -> p.copy(colorGrade = updated) }
+        return "Color Grading aktualisiert." to false
+    }
+
+    /** Verarbeitet `lut <id|pfad|off> [intensität%]`. */
+    internal fun executeLutCommand(args: List<String>): Pair<String, Boolean> {
+        val raw = args.firstOrNull()?.trim()
+            ?: return "Verfügbare LUTs: ${BuiltInLut.entries.joinToString(", ") { it.id }} oder Pfad zur .cube-Datei" to true
+        if (raw.lowercase() in listOf("off", "none", "aus", "reset")) {
+            setLut(null)
+            return "LUT deaktiviert." to false
+        }
+        val intensity = args.getOrNull(1)?.let { tok ->
+            val clean = tok.replace("%", "").replace(",", ".")
+            val num = clean.toFloatOrNull()
+            if (num != null) {
+                if (tok.contains("%") || num > 1.0f) (num / 100f).coerceIn(0f, 1f) else num.coerceIn(0f, 1f)
+            } else null
+        } ?: project.colorGrade.lutIntensity
+
+        val builtIn = BuiltInLut.fromIdOrName(raw)
+        if (builtIn != null) {
+            setLut(builtIn.id, intensity)
+            return "LUT '${builtIn.displayName}' (${(intensity * 100).roundToInt()}%) aktiviert." to false
+        }
+        val custom = project.customLuts.firstOrNull {
+            it.id.equals(raw, ignoreCase = true) || it.displayName.equals(raw, ignoreCase = true)
+        }
+        if (custom != null) {
+            setLut(custom.id, intensity)
+            return "LUT '${custom.displayName}' (${(intensity * 100).roundToInt()}%) aktiviert." to false
+        }
+        val f = java.io.File(raw.trim('"', '\''))
+        if (f.isFile && f.extension.equals("cube", ignoreCase = true)) {
+            val entry = registerCustomLut(f.nameWithoutExtension, f.absolutePath)
+            if (intensity < 0.999f) setLut(entry.id, intensity)
+            return ".cube LUT '${entry.displayName}' geladen (${(intensity * 100).roundToInt()}%)." to false
+        }
+        return "LUT '$raw' nicht gefunden. Nutze: ${BuiltInLut.entries.joinToString(", ") { it.id }} oder Pfad zu .cube" to true
+    }
+
+    /** Verarbeitet `bg ...` Befehle für hybriden Hintergrund-Austausch. */
+    internal fun executeBackgroundCommand(rawArgs: String): Pair<String, Boolean> {
+        val trimmed = rawArgs.trim()
+        if (trimmed.isEmpty()) {
+            return "Syntax: bg off | subject | person | studio | chroma [#00FF00] [sim 0,28] [smooth 0,12] [spill 0,35] | image <pfad> | video <pfad> | color <#hex> | blur <px> | feather <0..1> | threshold <0..1> | maxsize <360..1440> | point +x,y / -x,y | points clear" to true
+        }
+        val tokens = trimmed.split(Regex("\\s+"))
+        var cfg = project.background
+        var i = 0
+        var changed = false
+        while (i < tokens.size) {
+            val tok = tokens[i].lowercase()
+            when (tok) {
+                "off", "aus", "none", "reset" -> {
+                    cfg = cfg.copy(mode = BackgroundMode.OFF); changed = true; i++
+                }
+                "ai", "subject", "motiv", "guitar" -> {
+                    cfg = cfg.copy(mode = BackgroundMode.AI_SUBJECT); changed = true; i++
+                }
+                "person", "selfie" -> {
+                    cfg = cfg.copy(mode = BackgroundMode.AI_PERSON); changed = true; i++
+                }
+                "studio", "matanyone" -> {
+                    cfg = cfg.copy(mode = BackgroundMode.AI_STUDIO); changed = true; i++
+                }
+                "maxsize" -> {
+                    val v = tokens.getOrNull(i + 1)?.toIntOrNull()
+                        ?: return "Nach 'maxsize' fehlt eine Auflösung in Pixeln (360..1440, z.B. 720)." to true
+                    cfg = cfg.copy(studioMaxSize = v.coerceIn(360, 1440)); changed = true; i += 2
+                }
+                "point" -> {
+                    val rawPt = tokens.getOrNull(i + 1)
+                        ?: return "Nach 'point' fehlen normierte Koordinaten (z.B. +0,45,0,60 oder -0,80,0,50)." to true
+                    val positive = !rawPt.startsWith("-")
+                    val coords = rawPt.removePrefix("+").removePrefix("-").split(",")
+                    // Komma-Dezimaltrenner wie "+0,45,0,60" sauber als 2 oder 4 Teile parsen
+                    val (px, py) = when (coords.size) {
+                        2 -> (coords[0].toFloatOrNull() ?: return "Ungültiger X-Wert in '$rawPt'." to true) to
+                            (coords[1].toFloatOrNull() ?: return "Ungültiger Y-Wert in '$rawPt'." to true)
+                        4 -> ("${coords[0]}.${coords[1]}".toFloatOrNull() ?: return "Ungültiger X-Wert in '$rawPt'." to true) to
+                            ("${coords[2]}.${coords[3]}".toFloatOrNull() ?: return "Ungültiger Y-Wert in '$rawPt'." to true)
+                        else -> return "Ungültiges Punktformat '$rawPt' (erwartet: +0,45,0,60 oder +0.45,0.60)." to true
+                    }
+                    cfg = cfg.copy(
+                        mode = if (cfg.mode == BackgroundMode.OFF) BackgroundMode.AI_STUDIO else cfg.mode,
+                        studioPoints = cfg.studioPoints + StudioMaskPoint(px.coerceIn(0f, 1f), py.coerceIn(0f, 1f), positive),
+                    )
+                    changed = true; i += 2
+                }
+                "points" -> {
+                    val action = tokens.getOrNull(i + 1)?.lowercase()
+                    if (action == "clear" || action == "reset") {
+                        cfg = cfg.copy(studioPoints = emptyList()); changed = true; i += 2
+                    } else {
+                        return "Syntax: bg points clear" to true
+                    }
+                }
+                "chroma", "chromakey", "greenscreen", "bluescreen" -> {
+                    val defaultKey = if (tok == "bluescreen") 0xFF0000FFL else 0xFF00FF00L
+                    cfg = cfg.copy(mode = BackgroundMode.CHROMA_KEY, chromaColorArgb = defaultKey)
+                    val nextHex = tokens.getOrNull(i + 1)?.let(::parseHexArgb)
+                    if (nextHex != null) {
+                        cfg = cfg.copy(chromaColorArgb = nextHex)
+                        i += 2
+                    } else {
+                        i++
+                    }
+                    changed = true
+                }
+                "sim", "similarity" -> {
+                    val v = tokens.getOrNull(i + 1)?.replace(",", ".")?.toFloatOrNull()
+                        ?: return "Nach 'sim' fehlt eine Zahl (z.B. 0,28)." to true
+                    cfg = cfg.copy(chromaSimilarity = v.coerceIn(0.02f, 0.9f)); changed = true; i += 2
+                }
+                "smooth", "smoothness" -> {
+                    val v = tokens.getOrNull(i + 1)?.replace(",", ".")?.toFloatOrNull()
+                        ?: return "Nach 'smooth' fehlt eine Zahl (z.B. 0,12)." to true
+                    cfg = cfg.copy(chromaSmoothness = v.coerceIn(0.01f, 0.5f)); changed = true; i += 2
+                }
+                "spill", "despill" -> {
+                    val v = tokens.getOrNull(i + 1)?.replace(",", ".")?.toFloatOrNull()
+                        ?: return "Nach 'spill' fehlt eine Zahl (0..1)." to true
+                    cfg = cfg.copy(chromaSpill = v.coerceIn(0f, 1f)); changed = true; i += 2
+                }
+                "threshold", "schwelle" -> {
+                    val v = tokens.getOrNull(i + 1)?.replace(",", ".")?.toFloatOrNull()
+                        ?: return "Nach 'threshold' fehlt eine Zahl (0..1)." to true
+                    cfg = cfg.copy(maskThreshold = v.coerceIn(0.05f, 0.95f)); changed = true; i += 2
+                }
+                "feather", "weich" -> {
+                    val v = tokens.getOrNull(i + 1)?.replace(",", ".")?.toFloatOrNull()
+                        ?: return "Nach 'feather' fehlt eine Zahl (0..1)." to true
+                    cfg = cfg.copy(edgeFeather = v.coerceIn(0f, 1f)); changed = true; i += 2
+                }
+                "blur", "bokeh" -> {
+                    val nextNum = tokens.getOrNull(i + 1)?.replace(",", ".")?.toFloatOrNull()
+                    if (nextNum != null) {
+                        cfg = cfg.copy(bgBlurPx = nextNum.coerceIn(0f, 40f), fillType = if (tok == "bokeh") BackgroundFillType.BLUR_ORIGINAL else cfg.fillType)
+                        i += 2
+                    } else {
+                        cfg = cfg.copy(
+                            mode = if (cfg.mode == BackgroundMode.OFF) BackgroundMode.AI_SUBJECT else cfg.mode,
+                            fillType = BackgroundFillType.BLUR_ORIGINAL,
+                            bgBlurPx = cfg.bgBlurPx.coerceAtLeast(16f),
+                        )
+                        i++
+                    }
+                    changed = true
+                }
+                "color", "farbe" -> {
+                    val hex = tokens.getOrNull(i + 1)?.let(::parseHexArgb)
+                        ?: return "Nach 'color' fehlt ein Hex-Farbwert (z.B. #0A1020)." to true
+                    cfg = cfg.copy(
+                        mode = if (cfg.mode == BackgroundMode.OFF) BackgroundMode.AI_SUBJECT else cfg.mode,
+                        fillType = BackgroundFillType.SOLID_COLOR,
+                        colorArgb = hex,
+                    )
+                    changed = true; i += 2
+                }
+                "image", "bild" -> {
+                    val path = trimmed.substringAfter(tokens[i]).trim().trim('"', '\'')
+                    if (path.isEmpty()) return "Nach 'image' fehlt ein Dateipfad." to true
+                    cfg = cfg.copy(
+                        mode = if (cfg.mode == BackgroundMode.OFF) BackgroundMode.AI_SUBJECT else cfg.mode,
+                        fillType = BackgroundFillType.IMAGE,
+                        imagePath = path,
+                    )
+                    changed = true
+                    break
+                }
+                "video" -> {
+                    val path = trimmed.substringAfter(tokens[i]).trim().trim('"', '\'')
+                    if (path.isEmpty()) return "Nach 'video' fehlt ein Dateipfad." to true
+                    cfg = cfg.copy(
+                        mode = if (cfg.mode == BackgroundMode.OFF) BackgroundMode.AI_SUBJECT else cfg.mode,
+                        fillType = BackgroundFillType.VIDEO,
+                        videoPath = path,
+                    )
+                    changed = true
+                    break
+                }
+                else -> return "Unbekanntes bg-Argument '${tokens[i]}'." to true
+            }
+        }
+        if (!changed) return "Keine Änderung." to true
+        commitChange("Hintergrund: ${cfg.mode.label}") { p -> p.copy(background = cfg) }
+        return "Hintergrund gesetzt: ${cfg.mode.label} · ${cfg.fillType.label}" to false
+    }
+
+    private fun parseHexArgb(raw: String): Long? {
+        val clean = raw.trim().removePrefix("#")
+        return when (clean.length) {
+            6 -> clean.toLongOrNull(16)?.or(0xFF000000L)
+            8 -> clean.toLongOrNull(16)
+            else -> null
+        }
+    }
+
     companion object {
+        /** Parst `grade`-Parameter (`exposure +0,5 temp +0,3 lift 0.1 0 -0.1 ...`). */
+        fun parseColorGradeTokens(tokens: List<String>, base: ColorGradeConfig): ColorGradeConfig? {
+            var g = base
+            var i = 0
+            var any = false
+            while (i < tokens.size) {
+                val key = tokens[i].lowercase()
+                fun readF(offset: Int = 1): Float? =
+                    tokens.getOrNull(i + offset)?.replace(",", ".")?.replace("+", "")?.toFloatOrNull()
+                when (key) {
+                    "exposure", "exp", "belichtung" -> { val v = readF() ?: return null; g = g.copy(exposure = v.coerceIn(-2f, 2f)); i += 2; any = true }
+                    "contrast", "kontrast" -> { val v = readF() ?: return null; g = g.copy(contrast = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "highlights", "lichter" -> { val v = readF() ?: return null; g = g.copy(highlights = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "shadows", "schatten" -> { val v = readF() ?: return null; g = g.copy(shadows = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "whites", "weiss", "weiß" -> { val v = readF() ?: return null; g = g.copy(whites = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "blacks", "schwarz" -> { val v = readF() ?: return null; g = g.copy(blacks = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "temp", "temperature", "wärme", "waerme" -> { val v = readF() ?: return null; g = g.copy(temperature = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "tint", "tönung", "toenung" -> { val v = readF() ?: return null; g = g.copy(tint = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "sat", "saturation", "sättigung", "saettigung" -> { val v = readF() ?: return null; g = g.copy(saturation = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "vib", "vibrance", "dynamik" -> { val v = readF() ?: return null; g = g.copy(vibrance = v.coerceIn(-1f, 1f)); i += 2; any = true }
+                    "vignette", "vig" -> { val v = readF() ?: return null; g = g.copy(vignette = v.coerceIn(0f, 1f)); i += 2; any = true }
+                    "lift" -> {
+                        val r = readF(1) ?: return null; val gr = readF(2) ?: return null; val b = readF(3) ?: return null
+                        g = g.copy(liftR = r.coerceIn(-0.5f, 0.5f), liftG = gr.coerceIn(-0.5f, 0.5f), liftB = b.coerceIn(-0.5f, 0.5f))
+                        i += 4; any = true
+                    }
+                    "gamma" -> {
+                        val r = readF(1) ?: return null; val gr = readF(2) ?: return null; val b = readF(3) ?: return null
+                        g = g.copy(gammaR = r.coerceIn(-0.5f, 0.5f), gammaG = gr.coerceIn(-0.5f, 0.5f), gammaB = b.coerceIn(-0.5f, 0.5f))
+                        i += 4; any = true
+                    }
+                    "gain" -> {
+                        val r = readF(1) ?: return null; val gr = readF(2) ?: return null; val b = readF(3) ?: return null
+                        g = g.copy(gainR = r.coerceIn(-0.5f, 0.5f), gainG = gr.coerceIn(-0.5f, 0.5f), gainB = b.coerceIn(-0.5f, 0.5f))
+                        i += 4; any = true
+                    }
+                    else -> return null
+                }
+            }
+            return if (any) g else null
+        }
+
         /** So viele Einträge behält der Befehlsverlauf eines Projekts höchstens (älteste fallen weg). */
         const val MAX_COMMAND_LOG = 500
 

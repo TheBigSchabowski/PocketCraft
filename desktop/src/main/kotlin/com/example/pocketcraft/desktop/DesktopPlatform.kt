@@ -8,10 +8,12 @@ import com.example.pocketcraft.engine.PocketScriptPdfManualGenerator
 import com.example.pocketcraft.engine.ProjectEngine
 import com.example.pocketcraft.model.CustomFontEntry
 import com.example.pocketcraft.platform.PlatformHooks
+import java.awt.Desktop
 import java.awt.Toolkit
 import java.awt.datatransfer.DataFlavor
 import java.awt.datatransfer.StringSelection
 import java.io.File
+import java.net.URI
 
 /** Speicherorte der Desktop-App nach den Gepflogenheiten von macOS bzw. Linux (XDG). */
 object AppDirs {
@@ -33,6 +35,32 @@ object AppDirs {
 class DesktopPlatformHooks : PlatformHooks {
 
     override val isMobile: Boolean = false
+
+    override val appDataDir: File
+        get() = AppDirs.data
+
+    override fun openBrowserUrl(url: String): Boolean {
+        val openedViaAwt = runCatching {
+            if (Desktop.isDesktopSupported() && Desktop.getDesktop().isSupported(Desktop.Action.BROWSE)) {
+                Desktop.getDesktop().browse(URI(url))
+                true
+            } else {
+                false
+            }
+        }.getOrDefault(false)
+        if (openedViaAwt) return true
+        // Headless/Linux-Fallback über Betriebssystem-Launcher
+        val os = System.getProperty("os.name").lowercase()
+        val cmd = if (os.contains("mac")) listOf("open", url) else listOf("xdg-open", url)
+        return runCatching { ProcessBuilder(cmd).start(); true }.getOrDefault(false)
+    }
+
+    override fun materializeUriToFile(uriOrPath: String, targetNameHint: String): File? {
+        return runCatching {
+            val direct = File(uriOrPath)
+            if (direct.isFile) direct else VideoSource.fileOf(uriOrPath).takeIf { it.isFile }
+        }.getOrNull()
+    }
 
     private val fontCache = mutableMapOf<String, FontFamily?>()
 

@@ -406,6 +406,40 @@ object PocketScriptParser {
             return "Tempo auf ${clamped.roundToInt()} BPM gesetzt."
         }
 
+        // 0e2. Zeitgebundenes FilmCraft Color Grading (`0-5 grade exposure +0,6 temp +0,4 sat +0,2`)
+        Regex("""^($TIME_RANGE_TOKEN)\s+(?:set\s+)?(?:grade|color|colour)\s+(.+)$""", RegexOption.IGNORE_CASE).matchEntire(input)?.let { m ->
+            val rangeTok = normalizeRangeToken(m.groupValues[1])
+            val args = m.groupValues[2].trim().split(Regex("\\s+"))
+            val (range, rangeError) = parseTimeRangeChecked(rangeTok, engine)
+            if (range == null) {
+                return rangeError ?: "⚠ Ungültiger Zeitbereich '$rangeTok' für grade."
+            }
+            val first = args.firstOrNull()?.lowercase()
+            if (first in listOf("reset", "off", "clear")) {
+                engine.commitChange("Color Grading zurückgesetzt ($rangeTok)") { p ->
+                    p.copy(
+                        timedFormatSpans = p.timedFormatSpans.filterNot {
+                            it.startMs == range.startMs && it.endMs == range.endMs && it.colorGrade != null
+                        },
+                    )
+                }
+                return "Timed Color Grade entfernt ($rangeTok)."
+            }
+            val parsedGrade = ProjectEngine.parseColorGradeTokens(args, engine.project.colorGradeAt(range.startMs))
+                ?: return "⚠ Ungültige grade-Parameter '${m.groupValues[2].trim()}'."
+            val span = TimedFormatSpan(
+                id = uniqueId("grade"),
+                startMs = range.startMs,
+                endMs = range.endMs,
+                hasCustomRatio = false,
+                colorGrade = parsedGrade,
+            )
+            engine.commitChange("Color Grading $rangeTok") { p ->
+                p.copy(timedFormatSpans = p.timedFormatSpans + span)
+            }
+            return "Color Grading für ${ProjectEngine.formatSec(range.startMs)}–${ProjectEngine.formatSec(range.endMs)} gesetzt."
+        }
+
         // 0f. Audio-Befehle (`mute`, `unmute`, `2-5 mute`, `volume 150%`, `0-2 audio fade in`, `end-3..end audio fade out`)
         verbFirstAudioRegex.matchEntire(input)?.let { m ->
             val verb = m.groupValues[1].lowercase()
@@ -3342,6 +3376,14 @@ object PocketScriptPdfManualGenerator {
            - `let favs = [🚀, ⭐]` | `${'$'}favs[0]` | `for b in beats(0..8): ${'$'}b-{${'$'}b + 0,25} flash`
            - `for ...` / `while ...` / `repeat ...` unterstützen `break` & `continue`
            - `def calc(x); return ${'$'}x * 2; end` | `clamp(x, lo, hi)`, `lerp(a, b, t)`, `timecode(s)`, `pick(...)`
+        7. FilmCraft Color Grading, 3D-LUTs, Hintergrund-Austausch & Integrationen:
+           - `grade exposure +0,5 contrast +0,2 highlights -0,3 shadows +0,4 whites +0,1 blacks -0,1`
+           - `grade temp +0,3 tint -0,1 sat +0,2 vibrance +0,25 vignette 0,2`
+           - `grade lift 0,04 0 -0,05` | `grade gamma 0 0,02 0` | `grade gain 0,08 0,02 -0,04` | `grade reset`
+           - `0-5 grade exposure +0,6 temp +0,3` (zeitgebundenes Grading)
+           - `lut kodak2383 80%` | `lut fujieterna` | `lut tealorange` | `lut goldenhour` | `lut trix400` | `lut neonnight` | `lut log709` | `lut /pfad/look.cube` | `lut off`
+           - `bg subject image /pfad/hintergrund.png` | `bg studio image /pfad/hintergrund.png` | `bg maxsize 720` | `bg point +0,45,0,60` | `bg point -0,80,0,50` | `bg points clear` | `bg person blur 20` | `bg chroma #00FF00 sim 0,28 smooth 0,12 spill 0,35` | `bg color #0A0F1E` | `bg off`
+           - `scopes on` / `scopes off` | `higgsfield` (Dialog öffnen) | `ssh` (SSH Remote-Render öffnen)
     """.trimIndent()
 
     /**
@@ -3416,6 +3458,23 @@ object PocketScriptPdfManualGenerator {
                 "style hook = .gold.big.pop" to "Definiert einen wiederverwendbaren Stil: danach `0-3 text: HOOK!.@hook` (auch global style).",
                 "move text1 20 80 -> 80 20 ease" to "Animiert die Position eines Textes/Emojis (auch `size emoji1 50 -> 200 bounce`).",
                 "2-6 caption: Jam!.white.karaoke.hlgold" to "Echte Karaoke-Wort-Hervorhebung in Farbe, plus Animationen (.pop, .fade, .slideup, .typewriter) & Hex (.#FF5733).",
+            ),
+        ),
+        ManualSection(
+            title = "1e. FilmCraft Color Grading, 3D-LUTs, Hintergrund, Studio-Matting & SSH",
+            codeExamples = listOf(
+                "grade exposure +0,5 contrast +0,2 temp +0,3 sat +0,2" to "Belichtung, Kontrast, Weißabgleich & Sättigung (auch highlights, shadows, whites, blacks, tint, vibrance, vignette).",
+                "grade lift 0,04 0 -0,05" to "3-Wege-Farbräder für Schatten (lift), Mitten (gamma) und Lichter (gain); Reset mit `grade reset`.",
+                "0-5 grade exposure +0,6 temp +0,3" to "Zeitgebundenes Color Grading nur für Sekunde 0 bis 5.",
+                "lut kodak2383 80%" to "Eingebaute Film-LUT (fujieterna, tealorange, goldenhour, trix400, neonnight, log709), `.cube`-Datei oder `lut off`.",
+                "bg subject image /pfad/bild.png" to "On-Device KI-Freistellung (Motiv + Instrument) mit Ersatzbild (auch `bg person blur 20`, `bg color #0A0F1E`, `bg off`).",
+                "bg studio maxsize 720 image /pfad/bild.png" to "Studio-Matting (SAM 2.1 + MatAnyone auf Mac/PC/SSH-Worker, 720p schnell oder 1080p nativ; Android nutzt KI-Motiv-Fallback).",
+                "bg point +0,45,0,60" to "Positiver SAM-2.1-Hinweis (`+x,y` behält Motiv, `-x,y` schließt Störquellen wie Stative aus; normiert 0..1).",
+                "bg points clear" to "Löscht alle gesetzten Studio-Maskenpunkte und wechselt zurück auf automatisches Seeding.",
+                "bg chroma #00FF00 sim 0,28" to "Chroma-Key (Green-/Bluescreen) mit optionalem `smooth 0,12` und `spill 0,35`.",
+                "scopes on" to "Zeigt Live-RGB-Histogramm & Luma-Waveform in der Vorschau (`scopes off` zum Ausblenden).",
+                "higgsfield" to "Öffnet den Higgsfield Account-Login (OAuth 2.0) & MCP-Tool-Dialog.",
+                "ssh" to "Öffnet SSH Remote-Render (PC, MacBook-Preset mit RSA-3072-Keygen oder Hostinger VPS).",
             ),
         ),
         ManualSection(

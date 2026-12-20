@@ -19,6 +19,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import com.example.pocketcraft.engine.ProjectEngine
+import com.example.pocketcraft.integrations.SshRenderProfile
 import com.example.pocketcraft.platform.LocalPlatformHooks
 import com.example.pocketcraft.platform.PlatformHooks
 
@@ -50,7 +51,11 @@ fun PocketCraftApp(
     platform: PlatformHooks,
     onPickVideo: () -> Unit = {},
     onPickCustomFont: () -> Unit = {},
+    onPickBackgroundImage: () -> Unit = {},
+    onPickBackgroundVideo: () -> Unit = {},
+    onPickLutFile: () -> Unit = {},
     onExportVideo: () -> Unit = {},
+    onRemoteExport: (SshRenderProfile) -> Unit = {},
 ) {
     // Automatisches Speichern ein paar Sekunden nach der letzten Änderung
     LaunchedEffect(engine.project) {
@@ -86,6 +91,9 @@ fun PocketCraftApp(
                         engine = engine,
                         isLandscape = true,
                         onPickCustomFont = onPickCustomFont,
+                        onPickBackgroundImage = onPickBackgroundImage,
+                        onPickBackgroundVideo = onPickBackgroundVideo,
+                        onPickLutFile = onPickLutFile,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxHeight(),
@@ -106,6 +114,9 @@ fun PocketCraftApp(
                         engine = engine,
                         isLandscape = false,
                         onPickCustomFont = onPickCustomFont,
+                        onPickBackgroundImage = onPickBackgroundImage,
+                        onPickBackgroundVideo = onPickBackgroundVideo,
+                        onPickLutFile = onPickLutFile,
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
@@ -142,6 +153,23 @@ fun PocketCraftApp(
                 PocketScriptPdfManualDialog(
                     engine = engine,
                     onClose = { engine.isPdfManualOpen = false },
+                )
+            }
+
+            // Higgsfield Account-Login & MCP-Tool-Dialog
+            if (engine.isHiggsfieldDialogOpen) {
+                HiggsfieldDialog(
+                    engine = engine,
+                    onClose = { engine.isHiggsfieldDialogOpen = false },
+                )
+            }
+
+            // SSH Remote-Render-Konfiguration (PC / Laptop / Hostinger-Server)
+            if (engine.isSshDialogOpen) {
+                SshRenderDialog(
+                    engine = engine,
+                    onRemoteExport = onRemoteExport,
+                    onClose = { engine.isSshDialogOpen = false },
                 )
             }
         }

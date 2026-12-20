@@ -21,7 +21,7 @@ android {
         applicationId = "com.example.pocketcraft"
         minSdk = 27
         targetSdk = 36
-        versionCode = 11
+        versionCode = 12
         versionName = libs.versions.app.get()
     }
 
@@ -48,6 +48,9 @@ dependencies {
     implementation(libs.media3.transformer)
     implementation(libs.media3.effect)
     implementation(libs.media3.common)
+    implementation(libs.mwiede.jsch)
+    implementation(libs.mlkit.segmentation.selfie)
+    implementation(libs.mlkit.subject.segmentation)
 
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.16")

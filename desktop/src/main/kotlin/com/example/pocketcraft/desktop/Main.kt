@@ -17,6 +17,8 @@ import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import com.example.pocketcraft.engine.ProjectEngine
 import com.example.pocketcraft.engine.ProjectStore
+import com.example.pocketcraft.integrations.SshRemoteRenderer
+import com.example.pocketcraft.integrations.SshRenderProfile
 import com.example.pocketcraft.ui.PocketCraftApp
 import kotlinx.coroutines.launch
 import org.jetbrains.skia.Image
@@ -145,12 +147,79 @@ fun main(args: Array<String>) {
                 }
             }
 
+            val pickBgImage: () -> Unit = {
+                chooseFile(window, "Hintergrundbild auswählen", listOf("png", "jpg", "jpeg", "webp"))?.let { file ->
+                    engine.setBackgroundImage(file.absolutePath)
+                    engine.statusBanner = "✓ Hintergrundbild gesetzt: ${file.name}"
+                }
+            }
+
+            val pickBgVideo: () -> Unit = {
+                chooseFile(window, "Hintergrundvideo auswählen", listOf("mp4", "mov", "m4v", "mkv", "webm"))?.let { file ->
+                    engine.setBackgroundVideo(file.absolutePath)
+                    engine.statusBanner = "✓ Hintergrundvideo gesetzt: ${file.name}"
+                }
+            }
+
+            val pickLut: () -> Unit = {
+                chooseFile(window, "3D-LUT auswählen (.cube)", listOf("cube"))?.let { file ->
+                    val entry = engine.registerCustomLut(file.nameWithoutExtension, file.absolutePath)
+                    engine.statusBanner = "✓ 3D-LUT '${entry.displayName}' geladen!"
+                }
+            }
+
+            val remoteExport: (SshRenderProfile) -> Unit = remoteAction@{ profile ->
+                if (engine.exportProgress != null) {
+                    engine.statusBanner = "Export läuft bereits (${engine.exportProgress}%)…"
+                    return@remoteAction
+                }
+                if (engine.project.videoUri == null) {
+                    engine.statusBanner = "Lade zuerst ein Video über 📂 Video."
+                    return@remoteAction
+                }
+                engine.isPlaying = false
+                engine.autosave()
+                engine.exportProgress = 0
+                val outFile = DesktopVideoExporter.defaultOutputFile(engine.project)
+                val proj = engine.project
+                scope.launch {
+                    val res = try {
+                        SshRemoteRenderer.renderRemotely(
+                            profile = profile,
+                            project = proj,
+                            platform = platform,
+                            outputFile = outFile,
+                            onStatus = { msg ->
+                                engine.sshStatusMessage = msg
+                                engine.statusBanner = msg
+                            },
+                            onProgress = { pct -> engine.exportProgress = pct },
+                        )
+                    } finally {
+                        engine.exportProgress = null
+                    }
+                    res.onSuccess { file ->
+                        engine.statusBanner = "✓ SSH-Render gespeichert: ${file.path}"
+                        engine.bannerAction = ProjectEngine.BannerAction("▶ Ansehen") {
+                            runCatching { Desktop.getDesktop().open(file) }
+                        }
+                    }.onFailure { err ->
+                        engine.sshStatusMessage = "⚠ ${err.message}"
+                        engine.statusBanner = "⚠ SSH-Render fehlgeschlagen: ${err.message}"
+                    }
+                }
+            }
+
             PocketCraftApp(
                 engine = engine,
                 platform = platform,
                 onPickVideo = pickVideo,
                 onPickCustomFont = pickFont,
+                onPickBackgroundImage = pickBgImage,
+                onPickBackgroundVideo = pickBgVideo,
+                onPickLutFile = pickLut,
                 onExportVideo = exportVideo,
+                onRemoteExport = remoteExport,
             )
         }
     }

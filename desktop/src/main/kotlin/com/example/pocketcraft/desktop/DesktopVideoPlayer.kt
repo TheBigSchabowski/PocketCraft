@@ -13,20 +13,29 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
+import com.example.pocketcraft.engine.BackgroundCompositor
+import com.example.pocketcraft.engine.ColorGrading
 import com.example.pocketcraft.engine.FilterMath
 import com.example.pocketcraft.engine.ProjectEngine
+import com.example.pocketcraft.engine.VideoScopesCalculator
+import com.example.pocketcraft.model.BackgroundFillType
+import com.example.pocketcraft.model.BackgroundMode
 import com.example.pocketcraft.ui.PreviewPlaybackController
 import com.example.pocketcraft.ui.TrimAwarePlaybackEffects
 import org.bytedeco.javacv.FFmpegFrameGrabber
 import org.bytedeco.javacv.Frame
+import org.jetbrains.skia.ColorAlphaType
 import org.jetbrains.skia.ColorFilter
 import org.jetbrains.skia.ColorMatrix
+import org.jetbrains.skia.ColorType
 import org.jetbrains.skia.FilterMipmap
 import org.jetbrains.skia.FilterMode
 import org.jetbrains.skia.Image
+import org.jetbrains.skia.ImageInfo
 import org.jetbrains.skia.MipmapMode
 import org.jetbrains.skia.Paint
 import org.jetbrains.skia.Rect
+import java.io.File
 import java.nio.ShortBuffer
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -297,11 +306,82 @@ fun DesktopVideoPreview(engine: ProjectEngine, videoUri: String, modifier: Modif
     }
 
     val activeFilter = engine.currentFilter(engine.playheadMs)
-    val filterMatrix = remember(activeFilter) { FilterMath.colorMatrix(activeFilter) }
+    val activeGrade = engine.currentColorGrade(engine.playheadMs)
+    val activeBg = engine.project.background
+    val filterMatrix = remember(activeFilter, activeGrade) { FilterMath.colorMatrix(activeFilter, activeGrade) }
+    val previewLut = remember(activeFilter, activeGrade, engine.project.customLuts) {
+        if (!activeGrade.isNeutral()) {
+            ColorGrading.compileLut(activeFilter, activeGrade, engine.project.customLuts, size = 17)
+        } else {
+            null
+        }
+    }
+    var lastScopeMs by remember { mutableStateOf(0L) }
+    val bgPath = activeBg.imagePath
+    val bgImage = remember(bgPath, activeBg.fillType, activeBg.mode) {
+        if (activeBg.mode != BackgroundMode.OFF && activeBg.fillType == BackgroundFillType.IMAGE && !bgPath.isNullOrBlank()) {
+            runCatching {
+                File(bgPath).takeIf { it.isFile }?.let { Image.makeFromEncoded(it.readBytes()) }
+            }.getOrNull()
+        } else {
+            null
+        }
+    }
+    DisposableEffect(bgImage) {
+        onDispose { bgImage?.close() }
+    }
+
+    // Live-Scopes & Vorschau-Status bei neuem Bild aktualisieren
+    val displayImage = remember(frameTick, previewLut, activeBg, bgImage, engine.showVideoScopes) {
+        val raw = image ?: return@remember null
+        val needBg = activeBg.mode != BackgroundMode.OFF
+        if (!needBg && previewLut == null && !engine.showVideoScopes) return@remember raw
+
+        val info = ImageInfo(raw.width, raw.height, ColorType.BGRA_8888, ColorAlphaType.PREMUL)
+        val rawBmp = org.jetbrains.skia.Bitmap().apply { allocPixels(info) }
+        val px = org.jetbrains.skia.Canvas(rawBmp).use { c ->
+            c.clear(0)
+            c.drawImage(raw, 0f, 0f)
+            rawBmp.readPixels(info, raw.width * 4, 0, 0)
+        }
+        rawBmp.close()
+        if (px == null) return@remember raw
+
+        val processed = if (needBg) {
+            val bgBytes = bgImage?.let { bg ->
+                val bBmp = org.jetbrains.skia.Bitmap().apply { allocPixels(info) }
+                val bytes = org.jetbrains.skia.Canvas(bBmp).use { c ->
+                    c.drawImageRect(bg, Rect.makeWH(bg.width.toFloat(), bg.height.toFloat()), Rect.makeWH(raw.width.toFloat(), raw.height.toFloat()))
+                    bBmp.readPixels(info, raw.width * 4, 0, 0)
+                }
+                bBmp.close()
+                bytes
+            }
+            BackgroundCompositor.compositeBgraFrame(px, bgBytes, raw.width, raw.height, activeBg).first
+        } else {
+            px
+        }
+        previewLut?.applyToBgraInPlace(processed, raw.width, raw.height)
+        val now = System.currentTimeMillis()
+        if (engine.showVideoScopes && now - lastScopeMs > 150L) {
+            lastScopeMs = now
+            engine.latestScopes = VideoScopesCalculator.computeFromBgra(processed, raw.width, raw.height)
+        }
+        if (!needBg && previewLut == null) raw else Image.makeRaster(info, processed, raw.width * 4)
+    }
+
+    // Neu erzeugte Skia-Images beim Frame-Wechsel sauber freigeben, um Native-Memory-Leaks zu vermeiden.
+    DisposableEffect(displayImage) {
+        onDispose {
+            if (displayImage != null && displayImage !== image) {
+                displayImage.close()
+            }
+        }
+    }
 
     Canvas(modifier = modifier) {
         frameTick // Neuzeichnen bei jedem neuen Bild
-        val img = image ?: return@Canvas
+        val img = displayImage ?: return@Canvas
         val rotation = controller.info?.rotation ?: 0
         val shownW = if (rotation % 180 == 0) img.width else img.height
         val shownH = if (rotation % 180 == 0) img.height else img.width
@@ -309,7 +389,7 @@ fun DesktopVideoPreview(engine: ProjectEngine, videoUri: String, modifier: Modif
         val drawW = img.width * scale
         val drawH = img.height * scale
         val paint = Paint().apply {
-            if (filterMatrix != null) {
+            if (previewLut == null && filterMatrix != null) {
                 // Skia erwartet die Offsets im Bereich 0–1
                 val m = filterMatrix.copyOf()
                 for (i in intArrayOf(4, 9, 14, 19)) m[i] = m[i] / 255f

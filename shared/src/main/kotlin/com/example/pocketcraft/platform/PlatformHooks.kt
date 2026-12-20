@@ -19,6 +19,18 @@ interface PlatformHooks {
     /** `true` auf dem Handy (Touch-Texte, Mikrofon), `false` auf macOS / Linux. */
     val isMobile: Boolean
 
+    /** Verzeichnis für dauerhafte App-Daten (Integrationen, Caches, Einstellungen). */
+    val appDataDir: File
+
+    /** Öffnet eine HTTPS-URL im System-Browser (z.B. für Higgsfield OAuth-Login). */
+    fun openBrowserUrl(url: String): Boolean
+
+    /**
+     * Stellt eine Video-/Asset-URI als echte lokale Datei bereit (z.B. für den SFTP-Upload).
+     * Auf Android werden `content://`-URIs nach `cacheDir/ssh_stage/` kopiert.
+     */
+    fun materializeUriToFile(uriOrPath: String, targetNameHint: String): File?
+
     fun copyToClipboard(text: String)
 
     fun readClipboardText(): String?
